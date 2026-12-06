@@ -1,10 +1,15 @@
-# waf_proxy.py — Multi-threaded HTTP Reverse Proxy & WAF Core
+# waf_proxy.py — Multi-threaded HTTP Reverse Proxy & WAF Core (Stage 2)
 
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
 from urllib import error, request
-import config
+import uuid
 
-# Hop-by-hop headers that must not be forwarded across a proxy
+import config
+from core.rules import InspectionResult, inspect_request
+
 HOP_BY_HOP = {
     "connection",
     "keep-alive",
@@ -15,6 +20,38 @@ HOP_BY_HOP = {
     "transfer-encoding",
     "upgrade",
 }
+
+THREAT_LOG_PATH = os.path.join("logs", "threats.jsonl")
+
+
+def log_threat(client_ip: str, method: str, path: str, user_agent: str, verdict: InspectionResult) -> str:
+    """Append a structured JSON threat event to logs/threats.jsonl and return an incident ID."""
+    os.makedirs("logs", exist_ok=True)
+    incident_id = f"INC-{uuid.uuid4().hex[:8].upper()}"
+
+    event = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "incident_id": incident_id,
+        "client_ip": client_ip,
+        "method": method,
+        "path": path,
+        "user_agent": user_agent,
+        "rule_id": verdict.rule_id,
+        "category": verdict.category,
+        "severity": verdict.severity,
+        "location": verdict.location,
+        "matched": verdict.matched,
+        "action": "BLOCKED",
+    }
+
+    with open(THREAT_LOG_PATH, "a", encoding="utf-8") as log_file:
+        log_file.write(json.dumps(event) + "\n")
+
+    print(
+        f"[BLOCKED] {incident_id} | {verdict.severity} | {verdict.rule_id} "
+        f"({verdict.category}) | {client_ip} -> {method} {path}"
+    )
+    return incident_id
 
 
 class SentinelProxyHandler(BaseHTTPRequestHandler):
@@ -32,12 +69,21 @@ class SentinelProxyHandler(BaseHTTPRequestHandler):
 
     def _handle_request(self, method: str):
         client_ip = self.client_address[0]
-        target_url = f"{config.UPSTREAM_URL.rstrip('/')}{self.path}"
+        user_agent = self.headers.get("User-Agent", "")
 
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length) if content_length > 0 else None
 
-        # Stage 2 & 3 security inspection hooks will plug in right here
+        # Stage 2: Deep signature inspection before touching upstream
+        verdict = inspect_request(self.path, self.headers, body)
+        if verdict.blocked:
+            incident_id = log_threat(client_ip, method, self.path, user_agent, verdict)
+            self._send_block_response(incident_id, verdict)
+            return
+
+        # Stage 3 rate limiter & IP jail will hook in right here
+
+        target_url = f"{config.UPSTREAM_URL.rstrip('/')}{self.path}"
 
         forward_headers = {
             k: v
@@ -71,16 +117,36 @@ class SentinelProxyHandler(BaseHTTPRequestHandler):
                 502, f"Sentinel-WAF Bad Gateway: Upstream unreachable ({conn_err.reason})"
             )
 
+    def _send_block_response(self, incident_id: str, verdict: InspectionResult):
+        payload = json.dumps(
+            {
+                "status": 403,
+                "firewall": "Sentinel-WAF/1.0",
+                "incident_id": incident_id,
+                "rule_id": verdict.rule_id,
+                "category": verdict.category,
+                "severity": verdict.severity,
+                "message": "Request blocked by Sentinel-WAF security policy.",
+            },
+            indent=2,
+        ).encode("utf-8")
+
+        self.send_response(403)
+        self.send_header("Content-Type", "application/json")
+        for sec_key, sec_val in config.SECURITY_HEADERS.items():
+            self.send_header(sec_key, sec_val)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _relay_response(self, status_code: int, headers, payload: bytes):
         self.send_response(status_code)
 
-        # Forward upstream headers without server banner leaks or duplicate lengths
         skip = HOP_BY_HOP | {"server", "date", "content-length", "content-encoding"}
         for key, value in headers:
             if key.lower() not in skip:
                 self.send_header(key, value)
 
-        # Inject hardened security headers on every response
         for sec_key, sec_val in config.SECURITY_HEADERS.items():
             self.send_header(sec_key, sec_val)
 
@@ -97,6 +163,7 @@ def run():
     )
     print(f"[+] Sentinel-WAF listening on http://{config.LISTEN_HOST}:{config.LISTEN_PORT}")
     print(f"[+] Protecting live upstream: {config.UPSTREAM_URL}")
+    print("[+] Deep Inspection Engine: ACTIVE (SQLi, XSS, Traversal, CmdInj, Recon, Scanners)")
     print("[*] Press Ctrl+C to shut down.\n")
     try:
         server.serve_forever()
