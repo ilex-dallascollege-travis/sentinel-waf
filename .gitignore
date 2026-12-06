@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 logs/*.jsonl
 logs/*.log
+logs/*.json
